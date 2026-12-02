@@ -1,1 +1,2 @@
 guest:$argon2id$v=19$m=19456,t=2,p=1$I08fsGu5/k5EZfQSjJbYuw$f+ouatJt+W564wCXBVQBSZfLXExv6/SLFIH2Weh8j6U
+admin:$argon2id$v=19$m=19456,t=2,p=1$qvlbC/g3a8fNjp+lF/GPOw$yO5FmZ+FSJn2f5887qeapRuf+Vh7iR/GwxFd64d3k9s
