@@ -1,2 +1,4 @@
 guest:$argon2id$v=19$m=19456,t=2,p=1$I08fsGu5/k5EZfQSjJbYuw$f+ouatJt+W564wCXBVQBSZfLXExv6/SLFIH2Weh8j6U
 admin:$argon2id$v=19$m=19456,t=2,p=1$qvlbC/g3a8fNjp+lF/GPOw$yO5FmZ+FSJn2f5887qeapRuf+Vh7iR/GwxFd64d3k9s
+archie:$argon2id$v=19$m=19456,t=2,p=1$G9cJjDpxuKzyRQ5z1zQElQ$jpDwh2l/1NS5k7lLSQrHcs/gD0fmRM8KABDv/Khk7eA -name
+ayden:$argon2id$v=19$m=19456,t=2,p=1$a88gIV21TtrxGM9QHU6kqA$Jl0UH0EXharDD4khmqWb0hOOEc9rImdQjlx1/cOhS2M -a!ds
