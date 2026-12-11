@@ -38,6 +38,11 @@ import base64
 import json
 import os
 import platform
+import shutil
+import logging
+import logging.handlers
+import faulthandler
+import traceback
 import random
 import socket
 import ssl
@@ -51,15 +56,169 @@ import urllib.request
 from pathlib import Path
 from typing import Optional
 
+# --------------------------------------------------------------------------- #
+# Startup diagnostics and Python interpreter discovery
+# --------------------------------------------------------------------------- #
+_LOG_DIR = Path.home() / ".shield_browser" / "logs"
+_LOG_FILE = _LOG_DIR / "startup.log"
+_LOGGER = logging.getLogger("shield_browser")
+_FAULT_LOG_HANDLE = None
+
+
+def _setup_startup_logging() -> None:
+    """Create a rotating diagnostic log; never make logging fatal."""
+    global _FAULT_LOG_HANDLE
+    try:
+        _LOG_DIR.mkdir(parents=True, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(
+            _LOG_FILE, maxBytes=2_000_000, backupCount=3, encoding="utf-8"
+        )
+        handler.setFormatter(logging.Formatter(
+            "%(asctime)s [%(levelname)s] %(process)d %(name)s: %(message)s"
+        ))
+        _LOGGER.setLevel(logging.INFO)
+        if not _LOGGER.handlers:
+            _LOGGER.addHandler(handler)
+        _LOGGER.propagate = False
+        try:
+            _FAULT_LOG_HANDLE = open(
+                _LOG_DIR / "faults.log", "a", encoding="utf-8"
+            )
+            faulthandler.enable(_FAULT_LOG_HANDLE, all_threads=True)
+        except Exception:
+            _LOGGER.exception("Could not enable faulthandler")
+    except Exception:
+        # Logging must never prevent the application from starting.
+        pass
+
+
+def _install_exception_logging() -> None:
+    def _handle_exception(exc_type, exc_value, exc_tb):
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        _LOGGER.critical(
+            "Uncaught exception", exc_info=(exc_type, exc_value, exc_tb)
+        )
+        try:
+            print("\nShield Browser crashed. Details:", _LOG_FILE, file=sys.stderr)
+            traceback.print_exception(exc_type, exc_value, exc_tb)
+        except Exception:
+            pass
+
+    sys.excepthook = _handle_exception
+    if hasattr(threading, "excepthook"):
+        def _thread_exception(args):
+            _LOGGER.error(
+                "Uncaught exception in thread %s",
+                getattr(args.thread, "name", "unknown"),
+                exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+            )
+        threading.excepthook = _thread_exception
+
+
+def _find_python_launcher() -> tuple[list[str], str]:
+    """Find a Python executable matching the currently running interpreter.
+
+    Prefer pythonw.exe beside the active interpreter for detached GUI mode.
+    Fall back to the active python.exe rather than accidentally selecting an
+    unrelated Python installation from PATH.
+    """
+    override = os.environ.get("SHIELD_PYTHON", "").strip().strip('"')
+    if override:
+        candidate = Path(override).expanduser()
+        if candidate.is_file():
+            return [str(candidate.resolve())], f"SHIELD_PYTHON={candidate}"
+        _LOGGER.warning("Ignoring invalid SHIELD_PYTHON override: %s", override)
+
+    active = Path(sys.executable).expanduser()
+    candidates: list[Path] = []
+    if active.name.lower() == "pythonw.exe":
+        candidates.append(active)
+        candidates.append(active.with_name("python.exe"))
+    else:
+        # Same-install pythonw is the ideal detached GUI launcher.
+        candidates.append(active.with_name("pythonw.exe"))
+        candidates.append(active)
+
+    base_exe = getattr(sys, "_base_executable", None)
+    if base_exe:
+        base = Path(base_exe).expanduser()
+        candidates.extend([base.with_name("pythonw.exe"), base])
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        try:
+            key = os.path.normcase(str(candidate.resolve()))
+            if key in seen:
+                continue
+            seen.add(key)
+            if candidate.is_file():
+                return [str(candidate.resolve())], "active Python installation"
+        except OSError:
+            continue
+
+    # Last resort: search PATH. Keep pythonw ahead of python for GUI startup.
+    for name in ("pythonw.exe", "python.exe", "pythonw", "python"):
+        found = shutil.which(name)
+        if found and Path(found).is_file():
+            return [str(Path(found).resolve())], f"PATH lookup: {name}"
+
+    # sys.executable is the only safe final fallback; the caller will log it.
+    return [sys.executable], "sys.executable fallback (existence not verified)"
+
+
+def _diagnose() -> int:
+    """Print useful environment/dependency diagnostics without launching UI."""
+    print("Shield Browser diagnostics")
+    print("--------------------------")
+    print(f"Platform:       {platform.platform()}")
+    print(f"Python:         {sys.version.split()[0]}")
+    print(f"Executable:     {sys.executable}")
+    print(f"Prefix:         {sys.prefix}")
+    print(f"Base prefix:    {sys.base_prefix}")
+    launcher, why = _find_python_launcher()
+    print(f"GUI launcher:   {' '.join(launcher)} ({why})")
+    print(f"Startup log:    {_LOG_FILE}")
+    failures = 0
+    for module in ("wireguard_requests", "PyQt6", "PyQt6.QtWebEngineWidgets",
+                   "PyQt6.QtWebEngineCore"):
+        try:
+            __import__(module)
+            print(f"[ OK ] {module}")
+        except Exception as exc:
+            failures += 1
+            print(f"[FAIL] {module}: {type(exc).__name__}: {exc}")
+            _LOGGER.exception("Diagnostic import failed: %s", module)
+    return 0 if failures == 0 else 1
+
+
+_setup_startup_logging()
+_install_exception_logging()
+_LOGGER.info("Module loading; executable=%s; platform=%s", sys.executable, sys.platform)
+
+
 try:
     import wireguard_requests as _wgr
     from wireguard_requests import WireGuardConfig, Peer
     from wireguard_requests import _native
-except ImportError as exc:  # pragma: no cover
-    raise SystemExit(
-        "wireguard-requests is required: pip install 'wireguard-requests>=0.0.2'\n"
-        f"({exc})"
-    )
+    _WGR_IMPORT_ERROR = None
+except ImportError as exc:  # defer failure so --help/--diagnose still work
+    _wgr = None
+    WireGuardConfig = None
+    Peer = None
+    _native = None
+    _WGR_IMPORT_ERROR = exc
+    _LOGGER.exception("Could not import wireguard-requests")
+
+
+def _require_wireguard() -> None:
+    if _WGR_IMPORT_ERROR is not None:
+        raise RuntimeError(
+            "wireguard-requests is required for VPN functionality. Install it "
+            "with: python -m pip install 'wireguard-requests>=0.0.2'. "
+            f"Import error: {_WGR_IMPORT_ERROR}"
+        ) from _WGR_IMPORT_ERROR
 
 MULLVAD_DNS = "10.64.0.1"
 
@@ -69,6 +228,7 @@ MULLVAD_DNS = "10.64.0.1"
 # --------------------------------------------------------------------------- #
 def load_config(path: str | os.PathLike) -> WireGuardConfig:
     """Parse a Mullvad WireGuard .conf file."""
+    _require_wireguard()
     cfg = WireGuardConfig.from_file(path)
     if not cfg.dns:
         cfg.dns = [MULLVAD_DNS]
@@ -315,6 +475,7 @@ class Tunnel:
     """A single userspace WireGuard tunnel backed by boringtun/smoltcp."""
 
     def __init__(self, config: WireGuardConfig):
+        _require_wireguard()
         self.config = config
         self._tunnel = _native.WgTunnel(config.to_native())
 
@@ -547,6 +708,7 @@ class SystemTunnel:
 # Self-test: prove the exit node through the tunnel
 # --------------------------------------------------------------------------- #
 def self_test(tunnel: Tunnel, timeout: float = 20.0) -> dict:
+    _require_wireguard()
     from wireguard_requests import WireGuardSocket
 
     sock = WireGuardSocket(tunnel._tunnel)
@@ -609,8 +771,9 @@ def _proxy_process(conf_path: str, conn) -> None:
         tunnel = mw.Tunnel.from_file(conf_path)
         proxy = mw.Socks5Proxy(tunnel).start()
     except Exception as exc:  # report, then die
+        _LOGGER.exception("WireGuard proxy worker failed during startup")
         try:
-            conn.send(("error", repr(exc)))
+            conn.send(("error", f"{type(exc).__name__}: {exc}"))
         except Exception:
             pass
         return
@@ -638,12 +801,32 @@ def _start_proxy_process(conf_path) -> tuple[int, str, Callable[[], None]]:
     proc = ctx.Process(target=_proxy_process,
                        args=(str(Path(conf_path).resolve()), child_conn),
                        daemon=True)
-    proc.start()
+    try:
+        proc.start()
+    except Exception:
+        _LOGGER.exception("Could not start WireGuard proxy worker")
+        parent_conn.close()
+        child_conn.close()
+        raise
     child_conn.close()
     if not parent_conn.poll(30):
-        proc.terminate()
-        raise mw.MullvadError("tunnel process failed to start")
-    msg = parent_conn.recv()
+        _LOGGER.error("Proxy worker did not report ready within 30 seconds; pid=%s", proc.pid)
+        if proc.is_alive():
+            proc.terminate()
+            proc.join(timeout=3)
+        parent_conn.close()
+        raise mw.MullvadError(
+            "tunnel process did not become ready within 30 seconds; "
+            f"see startup log: {_LOG_FILE}"
+        )
+    try:
+        msg = parent_conn.recv()
+    except EOFError as exc:
+        _LOGGER.exception("Proxy worker exited before sending startup status")
+        proc.join(timeout=3)
+        raise mw.MullvadError(
+            f"tunnel process exited during startup; see {_LOG_FILE}"
+        ) from exc
     if msg[0] == "error":
         proc.join(timeout=5)
         raise mw.MullvadError(f"tunnel process error: {msg[1]}")
@@ -1050,34 +1233,58 @@ def _windows_background_tuning() -> None:
 
 
 def _maybe_detach_windows(argv: list[str]) -> bool:
-    """On Windows, relaunch as a detached, console-less background process
-    (pythonw) and let the launching process exit. The child inherits the same
-    arguments and cwd, so config paths and settings still resolve."""
+    """Relaunch in a console-less process, with diagnostics preserved.
+
+    Returns True only when a child process was successfully created. If
+    launching fails, returns False so the current foreground process carries
+    on and the user can see errors.
+    """
     if sys.platform != "win32":
         return False
     if os.environ.get("SHIELD_DETACHED") == "1":
         return False
-    if "--smoke" in argv or "--no-detach" in argv:
+    if "--smoke" in argv or "--no-detach" in argv or "--foreground" in argv:
         return False
+
     try:
-        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
-        pyw = os.path.join(exe_dir, "pythonw.exe")
-        launcher = pyw if os.path.exists(pyw) else sys.executable
+        launcher, source = _find_python_launcher()
+        script = str(Path(__file__).resolve())
+        command = [*launcher, script, *argv]
         env = os.environ.copy()
         env["SHIELD_DETACHED"] = "1"
+        env["SHIELD_STARTUP_LOG"] = str(_LOG_FILE)
+
         DETACHED_PROCESS = 0x00000008
         CREATE_NEW_PROCESS_GROUP = 0x00000200
-        CREATE_NO_WINDOW = 0x08000000
         flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-        if launcher == sys.executable:
-            flags |= CREATE_NO_WINDOW
-        subprocess.Popen(
-            [launcher, os.path.abspath(__file__), *argv],
-            env=env, creationflags=flags, close_fds=True,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL)
+        exe_name = Path(launcher[0]).name.lower()
+        if exe_name == "python.exe":
+            flags |= 0x08000000  # CREATE_NO_WINDOW
+
+        _LOGGER.info("Detaching child using %s (%s)", launcher[0], source)
+        _LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(_LOG_FILE, "a", encoding="utf-8", buffering=1) as log:
+            child = subprocess.Popen(
+                command,
+                cwd=os.getcwd(),
+                env=env,
+                creationflags=flags,
+                close_fds=True,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=log,
+            )
+        _LOGGER.info("Detached child created; pid=%s", child.pid)
         return True
     except Exception:
+        _LOGGER.exception("Windows detachment failed; continuing in foreground")
+        try:
+            print(
+                f"Could not detach Shield Browser; continuing in this console. "
+                f"See {_LOG_FILE}", file=sys.stderr
+            )
+        except Exception:
+            pass
         return False
 
 
@@ -1803,10 +2010,6 @@ def run_gui(start_url: str, status: str, cleanup: Callable[[], None],
 # --------------------------------------------------------------------------- #
 def main(argv: Optional[list[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if _maybe_detach_windows(raw_argv):
-        return 0
-    _windows_background_tuning()
-
     ap = argparse.ArgumentParser(description="Mullvad-tunneled Python browser")
     ap.add_argument("--config", help="Mullvad WireGuard .conf file")
     ap.add_argument("--account", help="Mullvad account number (create a device)")
@@ -1815,14 +2018,28 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--system", action="store_true",
                     help="use full-device wg-quick/wireguard.exe instead of userspace")
     ap.add_argument("--home", help="start URL")
-    ap.add_argument("--no-detach", action="store_true",
-                    help="(Windows) stay attached to this console instead of "
-                         "relaunching as a background process")
+    ap.add_argument("--no-detach", "--foreground", dest="no_detach",
+                    action="store_true",
+                    help="stay in this console; do not relaunch in the background")
+    ap.add_argument("--diagnose", action="store_true",
+                    help="check Python and required dependencies, then exit")
     ap.add_argument("--check", action="store_true",
                     help="run the exit-node self-test before opening")
     ap.add_argument("--smoke", action="store_true",
                     help="build the window headlessly and exit (self-check)")
     args = ap.parse_args(argv)
+
+    if args.diagnose:
+        return _diagnose()
+
+    # Parse first: --help and invalid arguments must never spawn a hidden child.
+    if not args.no_detach and _maybe_detach_windows(raw_argv):
+        return 0
+    if os.environ.get("SHIELD_DETACHED") == "1":
+        _windows_background_tuning()
+
+    _LOGGER.info("Starting application; foreground=%s; smoke=%s",
+                 args.no_detach, args.smoke)
 
     if args.smoke:
         _apply_chromium_flags(None)
@@ -1846,5 +2063,26 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
-
+    try:
+        exit_code = main()
+    except KeyboardInterrupt:
+        _LOGGER.info("Interrupted by user")
+        exit_code = 130
+    except SystemExit as exc:
+        # Preserve argparse's normal --help / usage exit codes.
+        code = exc.code
+        exit_code = code if isinstance(code, int) else (0 if code is None else 1)
+        if exit_code:
+            _LOGGER.exception("SystemExit during startup: %s", code)
+    except BaseException:
+        _LOGGER.exception("Fatal application startup/runtime failure")
+        try:
+            print(
+                f"Shield Browser failed. See startup log: {_LOG_FILE}",
+                file=sys.stderr,
+            )
+            traceback.print_exc()
+        except Exception:
+            pass
+        exit_code = 1
+    sys.exit(exit_code)
